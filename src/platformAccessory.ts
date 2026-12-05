@@ -11,6 +11,7 @@ class StateThermostat {
   targetTemperature = 0;
   currentHeatingCoolingState = 0;
   targetHeatingCoolingState = 0;
+  online = false;
   lock = new AsyncLock({ timeout: 5000 });
   validUntil = 0;
 }
@@ -89,8 +90,7 @@ export class SinopeThermostatAccessory {
   async handleCurrentHeatingCoolingStateGet(callback: CharacteristicGetCallback) {
     this.platform.log.debug('Triggered GET CurrentHeatingCoolingState');
 
-    const state = await this.getState();
-    callback(null, state.currentHeatingCoolingState);
+    await this.respondWithState(callback, state => state.currentHeatingCoolingState);
   }
 
 
@@ -100,8 +100,7 @@ export class SinopeThermostatAccessory {
   async handleTargetHeatingCoolingStateGet(callback: CharacteristicGetCallback) {
     this.platform.log.debug('Triggered GET TargetHeatingCoolingState');
 
-    const state = await this.getState();
-    callback(null, state.targetHeatingCoolingState);
+    await this.respondWithState(callback, state => state.targetHeatingCoolingState);
   }
 
   /**
@@ -110,7 +109,17 @@ export class SinopeThermostatAccessory {
   async handleTargetHeatingCoolingStateSet(value: CharacteristicValue, callback: CharacteristicSetCallback) {
     this.platform.log.debug('Triggered SET TargetHeatingCoolingState:' + value);
 
-    const state = await this.getState();
+    let state: StateThermostat;
+    try {
+      state = await this.getState();
+    } catch (error) {
+      callback(this.communicationFailure());
+      return;
+    }
+    if (!state.online) {
+      callback(this.communicationFailure());
+      return;
+    }
     const mode = Number(value);
     let setpointMode = '';
 
@@ -132,6 +141,8 @@ export class SinopeThermostatAccessory {
       this.platform.log.debug('updated device %s with TargetTemperature %d', this.device.name, value);
     } catch(error) {
       this.platform.log.error('could not update TargetTemperature of device %s', this.device.name);
+      callback(this.communicationFailure());
+      return;
     }
 
     callback(null);
@@ -143,8 +154,7 @@ export class SinopeThermostatAccessory {
   async handleCurrentTemperatureGet(callback: CharacteristicGetCallback) {
     this.platform.log.debug('Triggered GET CurrentTemperature');
 
-    const state = await this.getState();
-    callback(null, state.currentTemperature);
+    await this.respondWithState(callback, state => state.currentTemperature);
   }
 
 
@@ -154,8 +164,7 @@ export class SinopeThermostatAccessory {
   async handleTargetTemperatureGet(callback: CharacteristicGetCallback) {
     this.platform.log.debug('Triggered GET TargetTemperature');
 
-    const state = await this.getState();
-    callback(null, state.targetTemperature);
+    await this.respondWithState(callback, state => state.targetTemperature);
   }
 
   /**
@@ -170,6 +179,8 @@ export class SinopeThermostatAccessory {
       this.platform.log.debug('updated device %s with TargetTemperature %d', this.device.name, value);
     } catch(error) {
       this.platform.log.error('could not update TargetTemperature of device %s', this.device.name);
+      callback(this.communicationFailure());
+      return;
     }
 
     callback(null);
@@ -193,6 +204,45 @@ export class SinopeThermostatAccessory {
     callback(null);
   }
 
+  /**
+   * Reply to a GET with a value from the state, or with a communication failure
+   * when the thermostat (or the Neviweb API) is unreachable. HomeKit then shows
+   * the accessory as "No Response" instead of stale values.
+   */
+  private async respondWithState(
+    callback: CharacteristicGetCallback,
+    pick: (state: StateThermostat) => CharacteristicValue,
+  ) {
+    try {
+      const state = await this.getState();
+      if (!state.online) {
+        callback(this.communicationFailure());
+        return;
+      }
+      callback(null, pick(state));
+    } catch (error) {
+      this.platform.log.error('could not get state of device %s', this.device.name);
+      callback(this.communicationFailure());
+    }
+  }
+
+  private communicationFailure() {
+    return new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  }
+
+  private markOffline() {
+    this.state.online = false;
+    const error = this.communicationFailure();
+    for (const characteristic of [
+      this.platform.Characteristic.CurrentTemperature,
+      this.platform.Characteristic.TargetTemperature,
+      this.platform.Characteristic.CurrentHeatingCoolingState,
+      this.platform.Characteristic.TargetHeatingCoolingState,
+    ]) {
+      this.service.updateCharacteristic(characteristic, error);
+    }
+  }
+
   private async getState(): Promise<StateThermostat> {
     return await this.state.lock.acquire(STATE_KEY, async () => {
       if (!this.isValid(this.state.validUntil)) {
@@ -213,7 +263,18 @@ export class SinopeThermostatAccessory {
 
       this.state.validUntil = this.currentEpoch() + 10;
 
-      this.state.currentTemperature = deviceState.roomTemperature.value;
+      // When the thermostat loses its connection to the gateway, Neviweb still answers
+      // but without a usable room temperature
+      const roomTemperature = deviceState.roomTemperature?.value;
+      if (typeof roomTemperature !== 'number' || deviceState.roomTemperature?.error) {
+        this.platform.log.warn('device %s is not reachable by Neviweb: %s',
+          this.device.name, JSON.stringify(deviceState.roomTemperature));
+        this.markOffline();
+        return;
+      }
+      this.state.online = true;
+
+      this.state.currentTemperature = roomTemperature;
       this.service.updateCharacteristic(
         this.platform.Characteristic.CurrentTemperature,
         this.state.currentTemperature,
@@ -254,6 +315,7 @@ export class SinopeThermostatAccessory {
       // );
     } catch(error) {
       this.platform.log.error('could not fetch update for device %s from Neviweb API', this.device.name);
+      this.markOffline();
     }
   }
 
