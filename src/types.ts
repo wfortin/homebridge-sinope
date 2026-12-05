@@ -39,5 +39,6 @@ export interface SinopeDimmerStateRequest {
 }
 
 export interface RootTemperature {
-  value: number;
+  value: number | null;
+  error?: unknown;
 }
