@@ -5,6 +5,10 @@ import { SinopeThermostatAccessory, SinopeSwitchAccessory, SinopeOutletAccessory
 // import { SinopeDevice } from './types';
 import { SinopePlatformConfig } from './config';
 import { NeviwebApi } from './neviweb';
+import { describeError } from './rest-client';
+
+const DISCOVERY_RETRY_MIN_MS = 30 * 1000;
+const DISCOVERY_RETRY_MAX_MS = 30 * 60 * 1000;
 // import { NeviwebConfig } from './rest-client';
 
 /**
@@ -20,6 +24,9 @@ export class SinopePlatform implements DynamicPlatformPlugin {
   public readonly accessories: PlatformAccessory[] = [];
 
   public readonly neviweb: NeviwebApi;
+
+  private discoveryRetryMs = 0;
+  private discoveryTimer?: NodeJS.Timeout;
 
   constructor(
     public readonly log: Logger,
@@ -40,7 +47,7 @@ export class SinopePlatform implements DynamicPlatformPlugin {
     this.api.on('didFinishLaunching', async () => {
       log.debug('Executed didFinishLaunching callback');
       // run the method to discover / register your devices as accessories
-      await this.discoverDevices();
+      await this.discoverDevicesWithRetry();
     });
 
     this.api.on('shutdown', () => {
@@ -60,15 +67,41 @@ export class SinopePlatform implements DynamicPlatformPlugin {
   }
 
   /**
+   * Discovers the devices, retrying with an exponential backoff when the Neviweb API is unreachable
+   * (e.g. network not up yet after a reboot, or the API rate limiting us), so that a single failure at
+   * startup does not leave every accessory unresponsive until Homebridge is restarted.
+   */
+  async discoverDevicesWithRetry() {
+    this.discoveryTimer = undefined;
+    let succeeded = false;
+    try {
+      succeeded = await this.discoverDevices();
+    } catch (error) {
+      this.log.error('could not discover the neviweb devices (' + describeError(error) + ')');
+    }
+    if (succeeded) {
+      this.discoveryRetryMs = 0;
+      return;
+    }
+
+    this.discoveryRetryMs = this.discoveryRetryMs
+      ? Math.min(this.discoveryRetryMs * 2, DISCOVERY_RETRY_MAX_MS)
+      : DISCOVERY_RETRY_MIN_MS;
+    const delay = Math.max(this.discoveryRetryMs, this.neviweb.backoffRemaining());
+    this.log.warn('retrying the neviweb device discovery in ' + Math.round(delay / 1000) + 's');
+    this.discoveryTimer = setTimeout(() => this.discoverDevicesWithRetry(), delay);
+  }
+
+  /**
    * This is an example method showing how to register discovered accessories.
    * Accessories must only be registered once, previously created accessories
    * must not be registered again to prevent "duplicate UUID" errors.
    */
-  async discoverDevices() {
+  async discoverDevices(): Promise<boolean> {
     const connected = await this.neviweb.login();
     if (!connected) {
       this.log.error('could not authenticate to the neviweb API');
-      return;
+      return false;
     }
     this.log.info('successfully authenticated to the neviweb API');
 
@@ -299,6 +332,7 @@ export class SinopePlatform implements DynamicPlatformPlugin {
     }
 
     // this.updateDevices(thermostats);
+    return true;
   }
 
   // private async updateDevices(devices: SinopeDevice[]) {
@@ -326,6 +360,10 @@ export class SinopePlatform implements DynamicPlatformPlugin {
   // }
 
   async shutdown() {
+    if (this.discoveryTimer) {
+      clearTimeout(this.discoveryTimer);
+      this.discoveryTimer = undefined;
+    }
     const loggedOut = await this.neviweb.logout();
     if (!loggedOut) {
       this.log.error('could not log out from the neviweb API');

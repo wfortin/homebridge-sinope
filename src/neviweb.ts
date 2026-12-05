@@ -21,6 +21,10 @@ export class NeviwebApi {
     return this.restClient.login();
   }
 
+  backoffRemaining(): number {
+    return this.restClient.backoffRemaining();
+  }
+
   async logout(): Promise<boolean> {
     return this.restClient.logout();
   }
